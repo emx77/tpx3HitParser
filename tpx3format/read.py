@@ -18,6 +18,7 @@ def read_positions(f):
     approaching_rollover = False
     leaving_rollover = False
     while True:
+
         b = f.read(8)
         cursor = f.tell()
 
@@ -39,72 +40,108 @@ def read_positions(f):
 
         size = ((0xff & header[7]) << 8) | (0xff & header[6])
 
-        # Read the first package of the data package to figure out its type
-        pkg_data = f.read(8)
-        if len(pkg_data) < 8:
-            logger.error("Truncated file, no first data packet found at file position %d. Continuing with what we have." % f.tell())
-            break
+        ## header info, packet can have multiple 8 byte packets based on the 2 byte header.
+        ## logger.info('%d %d %d %d',cursor, chip_nr, mode, size)
 
-        pkg = struct.unpack("<Q", pkg_data)[0]
-        pkg_type = pkg >> 60
+        j=0
+        while (j<(size/8)):
 
-        # The SPIDR time is 16 bit (65536). It has a rollover time of 26.843 seconds
-        time = pkg & 0xffff
-        rollover = rollover_counter
+            cursor=f.tell()
+            # Read the next package of the data package
+            pkg_data = f.read(8)
+            if len(pkg_data) < 8:
+                logger.error("Truncated file, no first data packet found at file position %d. Continuing with what we have." % f.tell())
+                break
 
-        # Check if the time is nearing the limit of the rollover
-        if time > 0.9 * 65536.:
-            if leaving_rollover:
-                # We have already increased the rollover counter, so we need to reset it
-                rollover = rollover_counter - 1
-            elif not approaching_rollover:
-                # We must be approaching it
-                logger.debug("Approaching SPIDR timer rollover")
-                approaching_rollover = True
+            pkg = struct.unpack("<Q", pkg_data)[0]
+            pkg_type = pkg >> 60
+            
+            ##    
+            ## logger.info('%d %d %d %d %d %d',cursor, chip_nr, mode, size, (pkg>>48), pkg_type)
 
-        # We have been approaching the rollover, so if now see a low time, it probably is a rollover
-        if approaching_rollover and time < 0.01 * 65536.:
-            logger.debug("SPIDR timer rollover")
-            approaching_rollover = False
-            leaving_rollover = True
-            rollover_counter += 1
-            rollover = rollover_counter
+            rollover = rollover_counter    
 
-        # We are leaving the rollover, but we're far away by now
-        if leaving_rollover and time > 0.1 * 65536.:
-            logger.debug("Leaving SPIDR timer rollover")
-            approaching_rollover = False
-            leaving_rollover = False
+            # Parse the different package types
+            if pkg_type == 0x7:
+                logger.debug('control')
+                control_event = parse_control_packet(pkg, size)
 
-        # Parse the different package types
-        if pkg_type == 0x7:
-            control_event = parse_control_packet(pkg, size)
+                if control_event:
+                    control_events.append(control_event)
+            elif pkg_type == 0x5:
+                pass
+                logger.debug("Ox5 type")
+                #  Ox50 packet count 
+                #  Ox51 min max timestamp
+                #  Ox5a close shutter time stamp
+                #  Ox5c heart beat
+                #  Ox5f open shutter time stamp
+        
+            elif pkg_type == 0x4:
+                logger.debug('heartbeat')
+                parse_heartbeat_packet(pkg, size)
 
-            if control_event:
-                control_events.append(control_event)
-        elif pkg_type == 0x4:
-            parse_heartbeat_packet(pkg, size)
+                # TODO: Use heartbeat packages in calculating time
 
-            # TODO: Use heartbeat packages in calculating time
+                # Heartbeat packages are always followed by a 0x7145 or 0x7144 control package, and then possibly
+                # pixels. Continue to parse those pixels, but strip away the control package
+            
+                if size - (8*2) > 0:
+                    yield [cursor+16, size-(8*2), chip_nr, rollover]
 
-            # Heartbeat packages are always followed by a 0x7145 or 0x7144 control package, and then possibly
-            # pixels. Continue to parse those pixels, but strip away the control package
-            if size - (8*2) > 0:
-                yield [cursor+16, size-(8*2), chip_nr, rollover]
+            elif pkg_type == 0x6:
+                logger.info('tdc')
+                pass
+                logger.debug("TDC timestamp at position %d len %d" % (cursor, size))
+                # TODO: Use TDC packages
+                # tdc = parse_tdc_packet(pkg)
 
-        elif pkg_type == 0x6:
-            pass
-            logger.debug("TDC timestamp at position %d len %d" % (cursor, size))
-            # TODO: Use TDC packages
-            # tdc = parse_tdc_packet(pkg)
-        elif pkg_type == 0xb:
-            yield [cursor, size, chip_nr, rollover]
-            i += 1
-        else:
-            logger.warning("Found packet with unknown type %d" % pkg_type)
+            elif pkg_type == 0xb:
+                logger.debug('hit')
+                
 
-        # Skip over the data packets and to the next header
-        f.seek(cursor + size, 0)
+
+                # The SPIDR time is 16 bit (65536). It has a rollover time of 26.843 seconds
+                time = pkg & 0xffff
+                rollover = rollover_counter
+
+                # Check if the time is nearing the limit of the rollover
+                if time > 0.9 * 65536.:
+                    if leaving_rollover:
+                        # We have already increased the rollover counter, so we need to reset it
+                        rollover = rollover_counter - 1
+                    elif not approaching_rollover:
+                        # We must be approaching it
+                        logger.debug("Approaching SPIDR timer rollover")
+                        approaching_rollover = True
+
+                # We have been approaching the rollover, so if now see a low time, it probably is a rollover
+                if approaching_rollover and time < 0.01 * 65536.:
+                    logger.debug("SPIDR timer rollover")
+                    approaching_rollover = False
+                    leaving_rollover = True
+                    rollover_counter += 1
+                    rollover = rollover_counter
+
+                # We are leaving the rollover, but we're far away by now
+                if leaving_rollover and time > 0.1 * 65536.:
+                    logger.debug("Leaving SPIDR timer rollover")
+                    approaching_rollover = False
+                    leaving_rollover = False
+
+                yield [cursor, 8, chip_nr, rollover]
+                i += 1   
+        
+            else:
+                logger.warning("Found packet with unknown type %d" % pkg_type)
+
+            j=j+1 
+
+            # Skip over the data packets and to the next header
+            #cursor=cursor+8
+            #f.seek(cursor, 0)
+
+        
 
 
 def parse_heartbeat_packet(pkg, size):
@@ -284,7 +321,7 @@ def apply_toa_phase2_correction(x, cToA):
 
 
 def calculate_image_shape(hits_cross_extra_offset):
-    return 512 + 2 * hits_cross_extra_offset
+    return 1024 + 6 * hits_cross_extra_offset
 
 
 def combine_chips(hits, hits_cross_extra_offset):
@@ -292,8 +329,14 @@ def combine_chips(hits, hits_cross_extra_offset):
     # 2 1
     # 3 0
 
+    # 2x4-FR 
+    # 2 1 6 7R
+    # 3 0 4 5R
+
     # Calculate extra offset required for the cross pixels
     offset = 256 + 2 * hits_cross_extra_offset
+    offset2 = 512 + 4 * hits_cross_extra_offset
+    offset3 = 768 + 6 * hits_cross_extra_offset
 
     # ChipId 0
     ind = tuple([hits['chipId'] == 0])
@@ -314,6 +357,31 @@ def combine_chips(hits, hits_cross_extra_offset):
     ind = tuple([hits['chipId'] == 3])
     # hits['x'][ind] = hits['x'][ind]
     hits['y'][ind] = 255 - hits['y'][ind] + offset
+
+    # ChipId 4
+    ind = tuple([hits['chipId'] == 4])
+    hits['x'][ind] = hits['x'][ind] + offset2
+    hits['y'][ind] = 255 - hits['y'][ind] + offset
+
+    # ChipId 5
+    ind = tuple([hits['chipId'] == 5])
+    ##hits['x'][ind] = 255 - hits['x'][ind] + offset
+    ### hits['y'][ind] = hits['y'][ind]
+    tmp = hits['x'][ind]
+    hits['x'][ind] = 255 - hits['y'][ind] + offset3
+    hits['y'][ind] = 255-tmp + offset
+
+
+    # ChipId 6
+    ind = tuple([hits['chipId'] == 6])
+    hits['x'][ind] = 255 - hits['x'][ind] + offset2
+    # hits['y'][ind] = hits['y'][ind]
+
+    # ChipId 7
+    ind = tuple([hits['chipId'] == 7])
+    tmp = hits['x'][ind]
+    hits['x'][ind] = 255 - hits['y'][ind] + offset3
+    hits['y'][ind] = 255 - tmp
 
 
 def marker_pixel(hits, pixel):
